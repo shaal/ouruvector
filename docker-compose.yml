@@ -1,0 +1,59 @@
+services:
+  # ── Node.js API Server ──────────────────────────────────────────────────
+  server:
+    build:
+      context: .
+      dockerfile: packages/server/Dockerfile
+    ports:
+      - "3001:3001"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - OURO_SERVICE_URL=http://ouro:8000
+      - DATA_DIR=/app/data
+      - PORT=3001
+    depends_on:
+      ouro:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Next.js Web UI ─────────────────────────────────────────────────────
+  web:
+    build:
+      context: .
+      dockerfile: packages/web/Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://server:3001
+    depends_on:
+      - server
+    restart: unless-stopped
+
+  # ── Ouro Inference Service (Python / PyTorch) ──────────────────────────
+  ouro:
+    build:
+      context: ./services/ouro-inference
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/app/models
+    environment:
+      - MODEL_NAME=ByteDance-Seed/Ouro-1.4B
+      - HF_HOME=/app/models
+      - LOG_LEVEL=INFO
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    restart: unless-stopped

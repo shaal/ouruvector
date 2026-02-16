@@ -1,0 +1,24 @@
+{
+  "name": "ouruvector",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first self-improving reasoning engine: Ouro latent-loop LLM + ruvector self-learning vector/graph DB",
+  "scripts": {
+    "dev": "pnpm --filter @ouruvector/server dev & pnpm --filter @ouruvector/web dev",
+    "dev:server": "pnpm --filter @ouruvector/server dev",
+    "dev:web": "pnpm --filter @ouruvector/web dev",
+    "build": "pnpm -r build",
+    "build:server": "pnpm --filter @ouruvector/server build",
+    "build:web": "pnpm --filter @ouruvector/web build",
+    "test": "pnpm -r test",
+    "lint": "pnpm -r lint",
+    "clean": "pnpm -r clean",
+    "ouro:start": "cd services/ouro-inference && python main.py",
+    "ouro:setup": "cd services/ouro-inference && pip install -r requirements.txt"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "packageManager": "pnpm@10.28.2"
+}
