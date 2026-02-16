@@ -40,7 +40,7 @@ services:
     volumes:
       - ./models:/app/models
     environment:
-      - MODEL_NAME=ByteDance-Seed/Ouro-1.4B
+      - MODEL_NAME=ByteDance/Ouro-1.4B
       - HF_HOME=/app/models
       - LOG_LEVEL=INFO
     deploy:

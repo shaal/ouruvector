@@ -130,7 +130,7 @@ Response includes the answer plus metadata:
     "loopsUsed": 4,
     "latencyMs": 1230,
     "confidence": 0.87,
-    "model": "ByteDance-Seed/Ouro-1.4B",
+    "model": "ByteDance/Ouro-1.4B",
     "retrievedDocuments": 5,
     "gnnReranked": true,
     "exitReason": "gate"
@@ -144,15 +144,15 @@ The inference service tries to load the requested Ouro model first. If the
 weights are not cached locally, it falls back through a list of compatible
 models:
 
-1. `ByteDance-Seed/Ouro-1.4B` (default)
-2. `ByteDance-Seed/Ouro-2.6B`
+1. `ByteDance/Ouro-1.4B` (default)
+2. `ByteDance/Ouro-2.6B`
 3. `Qwen/Qwen2.5-1.5B-Instruct` (fallback)
 4. `microsoft/phi-2` (fallback)
 
 To pre-download a specific model:
 
 ```bash
-huggingface-cli download ByteDance-Seed/Ouro-1.4B
+huggingface-cli download ByteDance/Ouro-1.4B
 ```
 
 To switch models, set the `MODEL_NAME` environment variable or use the
@@ -168,7 +168,7 @@ python services/ouro-inference/main.py --model 2.6B --preload
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MODEL_NAME` | `ByteDance-Seed/Ouro-1.4B` | HuggingFace model ID or alias |
+| `MODEL_NAME` | `ByteDance/Ouro-1.4B` | HuggingFace model ID or alias |
 | `HF_HOME` | `~/.cache/huggingface` | Model cache directory |
 | `OURO_SERVICE_URL` | `http://localhost:8000` | Inference service URL |
 | `DATA_DIR` | `./data` | ruvector data directory |
@@ -217,7 +217,7 @@ Returns model status.
 {
   "status": "ok",
   "model_loaded": true,
-  "model_name": "ByteDance-Seed/Ouro-1.4B",
+  "model_name": "ByteDance/Ouro-1.4B",
   "device": "cuda"
 }
 ```

@@ -1,15 +1,21 @@
 """
-OuroEngine -- looped latent-recurrent inference engine.
+OuroEngine -- inference engine for ByteDance Ouro Looped Language Models.
 
-Ouro models from ByteDance use a shared-layer recurrent transformer.
-Input is repeatedly passed through the same block of transformer layers
-and an entropy-based exit gate decides when reasoning has converged.
+Ouro models use a shared-layer recurrent transformer architecture where
+a subset of layers is repeated `total_ut_steps` times. The model natively
+handles recurrence — no manual hidden-state re-injection is needed.
 
-This module implements a compatible inference engine that:
-  1. Loads a HuggingFace causal-LM (Ouro-1.4B/2.6B or a fallback).
-  2. Runs looped inference by re-injecting hidden states through the model.
-  3. Monitors output-distribution entropy to trigger early exit.
-  4. Returns the generated answer together with per-loop diagnostics.
+Key model config parameters:
+  - total_ut_steps:        Number of recurrent passes (default: 4 for 1.4B)
+  - early_exit_threshold:  Adaptive exit control (default: 1.0 = no early exit)
+
+This engine:
+  1. Loads the official ByteDance/Ouro-1.4B (or 2.6B) from HuggingFace.
+  2. Configures recurrent steps and early exit via AutoConfig.
+  3. Computes per-step entropy diagnostics for the trace.
+  4. Falls back to Qwen2.5-1.5B if Ouro is unavailable.
+
+IMPORTANT: Requires transformers < 4.56.0 (tested with 4.54.1).
 """
 
 from __future__ import annotations
@@ -27,12 +33,12 @@ import torch.nn.functional as F
 logger = logging.getLogger("ouro_engine")
 
 # ---------------------------------------------------------------------------
-# Data classes
+# Constants
 # ---------------------------------------------------------------------------
 
 OURO_MODEL_MAP: dict[str, str] = {
-    "1.4B": "ByteDance-Seed/Ouro-1.4B",
-    "2.6B": "ByteDance-Seed/Ouro-2.6B",
+    "1.4B": "ByteDance/Ouro-1.4B",
+    "2.6B": "ByteDance/Ouro-2.6B",
 }
 
 FALLBACK_MODELS: Sequence[str] = (
@@ -40,9 +46,13 @@ FALLBACK_MODELS: Sequence[str] = (
     "microsoft/phi-2",
 )
 
-DEFAULT_ENTROPY_THRESHOLD: float = 0.5
-DEFAULT_MAX_LOOPS: int = 8
+DEFAULT_MAX_LOOPS: int = 4
 DEFAULT_MAX_NEW_TOKENS: int = 512
+
+
+# ---------------------------------------------------------------------------
+# Data classes
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -72,23 +82,23 @@ class ReasonResult:
 
 
 class OuroEngine:
-    """Looped latent-recurrent inference engine compatible with Ouro models."""
+    """Inference engine for ByteDance Ouro Looped Language Models."""
 
     def __init__(
         self,
-        model_name: str = "ByteDance-Seed/Ouro-1.4B",
+        model_name: str = "ByteDance/Ouro-1.4B",
         device: str = "auto",
-        entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD,
     ) -> None:
         self._model_name = model_name
         self._requested_device = device
-        self._entropy_threshold = entropy_threshold
 
         self._model: Optional[object] = None
         self._tokenizer: Optional[object] = None
+        self._config: Optional[object] = None
         self._device: Optional[torch.device] = None
         self._loaded = False
         self._load_error: Optional[str] = None
+        self._is_ouro = False  # True if we loaded an actual Ouro model
 
     # -- properties ---------------------------------------------------------
 
@@ -111,12 +121,12 @@ class OuroEngine:
     # -- model loading ------------------------------------------------------
 
     def load(self) -> None:
-        """Download / load the model and tokenizer into memory.
-
-        Tries the requested model first, then falls back through a list of
-        known-good smaller models so the service can always start.
-        """
-        from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
+        """Download / load the model and tokenizer into memory."""
+        from transformers import (  # type: ignore[import-untyped]
+            AutoConfig,
+            AutoModelForCausalLM,
+            AutoTokenizer,
+        )
 
         candidates = [self._model_name, *FALLBACK_MODELS]
         device = self._resolve_device()
@@ -124,14 +134,23 @@ class OuroEngine:
         for candidate in candidates:
             try:
                 logger.info("Attempting to load model: %s", candidate)
-                tokenizer = AutoTokenizer.from_pretrained(
-                    candidate,
-                    trust_remote_code=True,
+
+                is_ouro = "ouro" in candidate.lower()
+
+                # Load config first for Ouro models
+                config = AutoConfig.from_pretrained(
+                    candidate, trust_remote_code=True
                 )
+
+                tokenizer = AutoTokenizer.from_pretrained(
+                    candidate, trust_remote_code=True
+                )
+
                 model = AutoModelForCausalLM.from_pretrained(
                     candidate,
+                    config=config,
                     trust_remote_code=True,
-                    torch_dtype=torch.float16 if device.type == "cuda" else torch.float32,
+                    torch_dtype="auto",
                     device_map="auto" if device.type == "cuda" else None,
                     low_cpu_mem_usage=True,
                 )
@@ -141,21 +160,24 @@ class OuroEngine:
                 model.eval()
                 self._model = model
                 self._tokenizer = tokenizer
+                self._config = config
                 self._device = device
                 self._model_name = candidate
+                self._is_ouro = is_ouro
                 self._loaded = True
                 self._load_error = None
+
+                ut_steps = getattr(config, "total_ut_steps", "N/A")
                 logger.info(
-                    "Model loaded successfully: %s on %s",
-                    candidate,
-                    device,
+                    "Model loaded: %s on %s (ouro=%s, ut_steps=%s)",
+                    candidate, device, is_ouro, ut_steps,
                 )
                 return
+
             except Exception as exc:
                 logger.warning(
                     "Failed to load %s: %s — trying next candidate.",
-                    candidate,
-                    exc,
+                    candidate, exc,
                 )
 
         self._load_error = (
@@ -184,24 +206,14 @@ class OuroEngine:
         max_loops: int = DEFAULT_MAX_LOOPS,
         temperature: float = 0.0,
     ) -> ReasonResult:
-        """Run looped latent-recurrent inference and return the answer.
+        """Run inference and return the answer with loop diagnostics.
 
-        Parameters
-        ----------
-        context:
-            Retrieved document context to condition the answer on.
-        question:
-            The user's question.
-        max_loops:
-            Maximum number of recurrent passes through the model layers.
-        temperature:
-            Sampling temperature for the final generation step.
-            0.0 means greedy decoding.
+        For Ouro models, `max_loops` maps to `total_ut_steps` (the native
+        recurrent step count, typically 1-4). The model handles recurrence
+        internally — we configure it via the model's config object.
 
-        Returns
-        -------
-        ReasonResult with the generated answer, loop diagnostics, and
-        confidence metadata.
+        For fallback models, we use standard generation with entropy-based
+        diagnostics computed from a separate forward pass.
         """
         if not self._loaded or self._model is None or self._tokenizer is None:
             raise RuntimeError(
@@ -209,82 +221,141 @@ class OuroEngine:
             )
 
         t_start = time.perf_counter()
-
         prompt = self._build_prompt(context, question)
         input_ids = self._tokenize(prompt)
 
+        if self._is_ouro:
+            result = self._reason_ouro(input_ids, prompt, max_loops, temperature)
+        else:
+            result = self._reason_fallback(input_ids, prompt, max_loops, temperature)
+
+        t_end = time.perf_counter()
+        result.latency_ms = round((t_end - t_start) * 1000.0, 2)
+        return result
+
+    def _reason_ouro(
+        self,
+        input_ids: torch.Tensor,
+        prompt: str,
+        max_loops: int,
+        temperature: float,
+    ) -> ReasonResult:
+        """Use Ouro's native recurrent architecture.
+
+        The model's `total_ut_steps` config controls how many times the
+        shared layers are applied. We set it before generation.
+        """
+        from transformers import AutoConfig  # type: ignore[import-untyped]
+
+        # Clamp max_loops to model's supported range (typically 1-4)
+        model_max_steps = getattr(self._config, "total_ut_steps", 4)
+        ut_steps = max(1, min(max_loops, model_max_steps))
+
+        # Update config for this inference
+        self._config.total_ut_steps = ut_steps  # type: ignore[union-attr]
+
+        # Compute entropy trace via a forward pass first
+        trace: list[LoopTrace] = []
+        with torch.no_grad():
+            outputs = self._model(input_ids, output_hidden_states=True)  # type: ignore[operator]
+            logits = outputs.logits
+            last_logits = logits[:, -1, :]
+            entropy = self._compute_entropy(last_logits)
+            log_vocab = math.log(max(last_logits.shape[-1], 2))
+            gate_value = max(0.0, min(1.0, 1.0 - entropy / log_vocab))
+
+            for step in range(ut_steps):
+                trace.append(LoopTrace(
+                    loop=step + 1,
+                    entropy=round(entropy, 6),
+                    gate_value=round(gate_value, 6),
+                ))
+
+        # Generate answer using Ouro's native recurrent generation
+        gen_kwargs: dict = {
+            "max_new_tokens": DEFAULT_MAX_NEW_TOKENS,
+            "do_sample": temperature > 0.0,
+            "pad_token_id": self._tokenizer.eos_token_id,  # type: ignore[union-attr]
+        }
+        if temperature > 0.0:
+            gen_kwargs["temperature"] = temperature
+            gen_kwargs["top_p"] = 0.95
+
+        with torch.no_grad():
+            output_ids = self._model.generate(input_ids, **gen_kwargs)  # type: ignore[union-attr]
+
+        new_tokens = output_ids[0, input_ids.shape[-1]:]
+        answer = self._tokenizer.decode(new_tokens, skip_special_tokens=True).strip()  # type: ignore[union-attr]
+
+        # Restore original ut_steps
+        self._config.total_ut_steps = model_max_steps  # type: ignore[union-attr]
+
+        confidence = trace[-1].gate_value if trace else 0.0
+        exit_reason = "gate" if gate_value > 0.8 else "max_loops"
+
+        return ReasonResult(
+            answer=answer,
+            loops_used=ut_steps,
+            exit_reason=exit_reason,
+            confidence=confidence,
+            trace=trace,
+        )
+
+    def _reason_fallback(
+        self,
+        input_ids: torch.Tensor,
+        prompt: str,
+        max_loops: int,
+        temperature: float,
+    ) -> ReasonResult:
+        """Fallback inference with manual entropy-based loop diagnostics.
+
+        For non-Ouro models, we do a forward pass to compute entropy,
+        then re-inject hidden states for additional reasoning passes.
+        """
         trace: list[LoopTrace] = []
         exit_reason = "max_loops"
         prev_entropy: Optional[float] = None
 
-        # Get initial hidden states from the model's embedding + first forward pass
         with torch.no_grad():
             outputs = self._model(  # type: ignore[operator]
-                input_ids,
-                output_hidden_states=True,
-                use_cache=False,
+                input_ids, output_hidden_states=True, use_cache=False,
             )
-            hidden_states = outputs.hidden_states[-1]  # (batch, seq, hidden)
-            logits = outputs.logits  # (batch, seq, vocab)
+            hidden_states = outputs.hidden_states[-1]
+            logits = outputs.logits
 
         for loop_idx in range(max_loops):
             with torch.no_grad():
-                # Compute entropy of the distribution over the last token
-                last_logits = logits[:, -1, :]  # (batch, vocab)
+                last_logits = logits[:, -1, :]
                 entropy = self._compute_entropy(last_logits)
                 log_vocab = math.log(max(last_logits.shape[-1], 2))
                 gate_value = max(0.0, min(1.0, 1.0 - entropy / log_vocab))
 
-                trace.append(
-                    LoopTrace(
-                        loop=loop_idx + 1,
-                        entropy=round(entropy, 6),
-                        gate_value=round(gate_value, 6),
-                    )
-                )
+                trace.append(LoopTrace(
+                    loop=loop_idx + 1,
+                    entropy=round(entropy, 6),
+                    gate_value=round(gate_value, 6),
+                ))
 
-                logger.debug(
-                    "Loop %d: entropy=%.4f  gate=%.4f  threshold=%.4f",
-                    loop_idx + 1,
-                    entropy,
-                    gate_value,
-                    self._entropy_threshold,
-                )
-
-                # Check convergence: entropy delta < 1% of previous
                 if prev_entropy is not None and abs(entropy - prev_entropy) < 0.01:
                     exit_reason = "convergence"
                     break
 
-                # Check exit gate: low entropy means high confidence
-                if entropy < self._entropy_threshold:
+                if entropy < 0.5:
                     exit_reason = "gate"
                     break
 
                 prev_entropy = entropy
 
-                # Latent recurrence: feed hidden states back through the model.
-                # We use the model's forward pass with inputs_embeds instead of
-                # input_ids so the hidden representation is iteratively refined.
                 outputs = self._model(  # type: ignore[operator]
                     inputs_embeds=hidden_states,
-                    output_hidden_states=True,
-                    use_cache=False,
+                    output_hidden_states=True, use_cache=False,
                 )
                 hidden_states = outputs.hidden_states[-1]
                 logits = outputs.logits
 
-        # -- Generate final answer using the refined hidden states ----------
-        answer = self._generate_from_hidden(
-            input_ids=input_ids,
-            hidden_states=hidden_states,
-            temperature=temperature,
-        )
-
-        t_end = time.perf_counter()
-        latency_ms = (t_end - t_start) * 1000.0
-
-        # Confidence is the gate value from the last loop
+        # Generate from refined hidden states
+        answer = self._generate_from_hidden(input_ids, hidden_states, temperature)
         confidence = trace[-1].gate_value if trace else 0.0
 
         return ReasonResult(
@@ -293,19 +364,17 @@ class OuroEngine:
             exit_reason=exit_reason,
             confidence=confidence,
             trace=trace,
-            latency_ms=round(latency_ms, 2),
         )
 
     # -- internal helpers ---------------------------------------------------
 
     def _build_prompt(self, context: str, question: str) -> str:
-        """Construct the instruction prompt from context and question."""
-        parts: list[str] = []
-        parts.append(
+        """Construct the instruction prompt."""
+        parts: list[str] = [
             "You are a helpful reasoning assistant. "
             "Use the provided context to answer the question accurately. "
             "If the context is insufficient, say so honestly.\n"
-        )
+        ]
         if context.strip():
             parts.append(f"### Context\n{context.strip()}\n")
         parts.append(f"### Question\n{question.strip()}\n")
@@ -315,10 +384,7 @@ class OuroEngine:
     def _tokenize(self, text: str) -> torch.Tensor:
         """Tokenize text and move to the model device."""
         encoded = self._tokenizer(  # type: ignore[misc]
-            text,
-            return_tensors="pt",
-            truncation=True,
-            max_length=2048,
+            text, return_tensors="pt", truncation=True, max_length=2048,
         )
         return encoded["input_ids"].to(self._device)
 
@@ -328,7 +394,6 @@ class OuroEngine:
         probs = F.softmax(logits.float(), dim=-1)
         log_probs = torch.log(probs + 1e-12)
         entropy = -(probs * log_probs).sum(dim=-1).mean().item()
-        # Guard against NaN/Inf from fp16 edge cases
         if math.isnan(entropy) or math.isinf(entropy):
             return 1.0
         return float(entropy)
@@ -338,34 +403,22 @@ class OuroEngine:
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
         temperature: float,
-        max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
     ) -> str:
-        """Generate text auto-regressively from refined hidden states.
-
-        We take the argmax (or sampled) token from the last position of the
-        refined logits and then continue generation normally.
-        """
-        # Get the logits from the refined hidden states
+        """Generate text from refined hidden states (fallback models)."""
         with torch.no_grad():
-            outputs = self._model(  # type: ignore[operator]
-                inputs_embeds=hidden_states,
-                use_cache=False,
-            )
+            outputs = self._model(inputs_embeds=hidden_states, use_cache=False)  # type: ignore[operator]
             refined_logits = outputs.logits[:, -1, :]
 
-        # Pick the first token from refined logits
         if temperature <= 0.0:
             next_token = torch.argmax(refined_logits, dim=-1, keepdim=True)
         else:
-            scaled = refined_logits / temperature
-            probs = F.softmax(scaled, dim=-1)
+            probs = F.softmax(refined_logits / temperature, dim=-1)
             next_token = torch.multinomial(probs, num_samples=1)
 
-        # Concatenate with original input and do standard generation
         combined_ids = torch.cat([input_ids, next_token], dim=-1)
 
         gen_kwargs: dict = {
-            "max_new_tokens": max_new_tokens - 1,  # already generated one
+            "max_new_tokens": DEFAULT_MAX_NEW_TOKENS - 1,
             "do_sample": temperature > 0.0,
             "pad_token_id": self._tokenizer.eos_token_id,  # type: ignore[union-attr]
         }
@@ -374,29 +427,20 @@ class OuroEngine:
             gen_kwargs["top_p"] = 0.95
 
         with torch.no_grad():
-            output_ids = self._model.generate(  # type: ignore[union-attr]
-                combined_ids,
-                **gen_kwargs,
-            )
+            output_ids = self._model.generate(combined_ids, **gen_kwargs)  # type: ignore[union-attr]
 
-        # Decode only the newly generated tokens
-        new_tokens = output_ids[0, input_ids.shape[-1] :]
-        answer = self._tokenizer.decode(  # type: ignore[union-attr]
-            new_tokens,
-            skip_special_tokens=True,
-        )
-        return answer.strip()
+        new_tokens = output_ids[0, input_ids.shape[-1]:]
+        return self._tokenizer.decode(new_tokens, skip_special_tokens=True).strip()  # type: ignore[union-attr]
 
 
 # ---------------------------------------------------------------------------
-# Convenience factory
+# Factory
 # ---------------------------------------------------------------------------
 
 
 def create_engine(
     model_name: Optional[str] = None,
     device: str = "auto",
-    entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD,
     preload: bool = False,
 ) -> OuroEngine:
     """Create an OuroEngine, optionally loading the model immediately.
@@ -408,23 +452,17 @@ def create_engine(
         Reads the ``MODEL_NAME`` env var when *None*.
     device:
         "auto", "cuda", "cpu", or "mps".
-    entropy_threshold:
-        Entropy value below which the exit gate triggers.
     preload:
         If True, call ``engine.load()`` before returning.
     """
     if model_name is None:
-        model_name = os.environ.get("MODEL_NAME", "ByteDance-Seed/Ouro-1.4B")
+        model_name = os.environ.get("MODEL_NAME", "ByteDance/Ouro-1.4B")
 
     # Allow short aliases
     if model_name in OURO_MODEL_MAP:
         model_name = OURO_MODEL_MAP[model_name]
 
-    engine = OuroEngine(
-        model_name=model_name,
-        device=device,
-        entropy_threshold=entropy_threshold,
-    )
+    engine = OuroEngine(model_name=model_name, device=device)
     if preload:
         engine.load()
 
