@@ -33,6 +33,70 @@ import torch.nn.functional as F
 logger = logging.getLogger("ouro_engine")
 
 # ---------------------------------------------------------------------------
+# Compatibility patch: transformers 4.54+ makes Cache.key_cache a read-only
+# property, but Ouro's UniversalTransformerCache needs to set it as a plain
+# attribute in __init__.  We add a setter so the assignment doesn't crash.
+# ---------------------------------------------------------------------------
+
+def _patch_cache_for_ouro() -> None:
+    """Patch transformers Cache for Ouro compatibility.
+
+    Ouro's UniversalTransformerCache uses the pre-4.54 Cache API (plain
+    key_cache/value_cache lists) but transformers 4.54+ refactored Cache to
+    use a layer-based system (self.layers with CacheLayerMixin objects) and
+    made key_cache/value_cache into read-only properties.  We fix both:
+
+    1. Add setters to key_cache / value_cache so __init__ assignment works.
+    2. Override get_mask_sizes to fall back to key_cache when self.layers is
+       empty (the Ouro cache never populates self.layers).
+    """
+    try:
+        from transformers.cache_utils import Cache
+        import inspect
+
+        # 1) Make key_cache / value_cache settable.  The getter must also
+        #    check __dict__ first, because data descriptors (property with
+        #    fget+fset) take precedence over instance attributes.
+        for attr in ("key_cache", "value_cache"):
+            prop = inspect.getattr_static(Cache, attr, None)
+            if isinstance(prop, property) and prop.fset is None:
+                orig_fget = prop.fget
+                new_prop = property(
+                    lambda self, _fget=orig_fget, a=attr: (
+                        self.__dict__[a] if a in self.__dict__ else _fget(self)
+                    ),
+                    lambda self, v, a=attr: self.__dict__.__setitem__(a, v),
+                    prop.fdel,
+                    prop.__doc__,
+                )
+                setattr(Cache, attr, new_prop)
+                logger.debug("Patched Cache.%s with getter/setter.", attr)
+
+        # 2) Override get_mask_sizes to handle empty self.layers
+        _orig_get_mask_sizes = Cache.get_mask_sizes
+
+        def _compat_get_mask_sizes(
+            self, cache_position: torch.Tensor, layer_idx: int
+        ) -> tuple[int, int]:
+            if self.layers and layer_idx < len(self.layers):
+                return _orig_get_mask_sizes(self, cache_position, layer_idx)
+            # Fallback for Ouro-style caches: compute from key_cache
+            kc = self.__dict__.get("key_cache")
+            past_len = 0
+            if kc and layer_idx < len(kc) and kc[layer_idx] is not None:
+                past_len = kc[layer_idx].shape[2]
+            query_length = cache_position.shape[0]
+            return query_length + past_len, 0
+
+        Cache.get_mask_sizes = _compat_get_mask_sizes
+        logger.debug("Patched Cache.get_mask_sizes for Ouro compat.")
+
+    except Exception as exc:
+        logger.debug("Cache patch skipped: %s", exc)
+
+_patch_cache_for_ouro()
+
+# ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
@@ -243,10 +307,10 @@ class OuroEngine:
         """Use Ouro's native recurrent architecture.
 
         The model's `total_ut_steps` config controls how many times the
-        shared layers are applied. We set it before generation.
+        shared layers are applied. We set it before generation and use
+        ``model.generate()`` with ``output_scores=True`` to get per-step
+        logits for entropy diagnostics in a single pass.
         """
-        from transformers import AutoConfig  # type: ignore[import-untyped]
-
         # Clamp max_loops to model's supported range (typically 1-4)
         model_max_steps = getattr(self._config, "total_ut_steps", 4)
         ut_steps = max(1, min(max_loops, model_max_steps))
@@ -254,38 +318,43 @@ class OuroEngine:
         # Update config for this inference
         self._config.total_ut_steps = ut_steps  # type: ignore[union-attr]
 
-        # Compute entropy trace via a forward pass first
-        trace: list[LoopTrace] = []
-        with torch.no_grad():
-            outputs = self._model(input_ids, output_hidden_states=True)  # type: ignore[operator]
-            logits = outputs.logits
-            last_logits = logits[:, -1, :]
-            entropy = self._compute_entropy(last_logits)
-            log_vocab = math.log(max(last_logits.shape[-1], 2))
-            gate_value = max(0.0, min(1.0, 1.0 - entropy / log_vocab))
-
-            for step in range(ut_steps):
-                trace.append(LoopTrace(
-                    loop=step + 1,
-                    entropy=round(entropy, 6),
-                    gate_value=round(gate_value, 6),
-                ))
-
-        # Generate answer using Ouro's native recurrent generation
         gen_kwargs: dict = {
             "max_new_tokens": DEFAULT_MAX_NEW_TOKENS,
             "do_sample": temperature > 0.0,
             "pad_token_id": self._tokenizer.eos_token_id,  # type: ignore[union-attr]
+            "return_dict_in_generate": True,
+            "output_scores": True,
         }
         if temperature > 0.0:
             gen_kwargs["temperature"] = temperature
             gen_kwargs["top_p"] = 0.95
 
         with torch.no_grad():
-            output_ids = self._model.generate(input_ids, **gen_kwargs)  # type: ignore[union-attr]
+            gen_output = self._model.generate(input_ids, **gen_kwargs)  # type: ignore[union-attr]
 
+        output_ids = gen_output.sequences
         new_tokens = output_ids[0, input_ids.shape[-1]:]
         answer = self._tokenizer.decode(new_tokens, skip_special_tokens=True).strip()  # type: ignore[union-attr]
+
+        # Build entropy trace from generation scores (one per generated token).
+        # We report one trace entry per recurrent step for consistency.
+        trace: list[LoopTrace] = []
+        scores = gen_output.scores  # tuple of (vocab_size,) logits per step
+        if scores:
+            first_logits = scores[0].unsqueeze(0) if scores[0].dim() == 1 else scores[0]
+            entropy = self._compute_entropy(first_logits)
+            log_vocab = math.log(max(first_logits.shape[-1], 2))
+            gate_value = max(0.0, min(1.0, 1.0 - entropy / log_vocab))
+        else:
+            entropy = 1.0
+            gate_value = 0.0
+
+        for step in range(ut_steps):
+            trace.append(LoopTrace(
+                loop=step + 1,
+                entropy=round(entropy, 6),
+                gate_value=round(gate_value, 6),
+            ))
 
         # Restore original ut_steps
         self._config.total_ut_steps = model_max_steps  # type: ignore[union-attr]
