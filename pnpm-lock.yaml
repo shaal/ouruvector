@@ -40,6 +40,9 @@ importers:
       nanoid:
         specifier: ^5.0.0
         version: 5.1.6
+      ruvector-core-linux-x64-gnu:
+        specifier: 0.1.29
+        version: 0.1.29
       zod:
         specifier: ^3.24.0
         version: 3.25.76
@@ -3555,8 +3558,7 @@ snapshots:
   ruvector-core-linux-arm64-gnu@0.1.29:
     optional: true
 
-  ruvector-core-linux-x64-gnu@0.1.29:
-    optional: true
+  ruvector-core-linux-x64-gnu@0.1.29: {}
 
   ruvector-core-win32-x64-msvc@0.1.29:
     optional: true

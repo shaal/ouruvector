@@ -6,15 +6,16 @@
  * perfectly acceptable as a fallback.
  */
 
-import { RuvLLM } from '@ruvector/ruvllm';
-
 export class FallbackReasoner {
-  private llm: RuvLLM;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private llm: any = null;
 
-  constructor() {
-    this.llm = new RuvLLM({
-      learningEnabled: true,
-    });
+  private async getLlm() {
+    if (this.llm) return this.llm;
+    const mod = await import('@ruvector/ruvllm');
+    const Cls = mod.RuvLLM ?? mod.default;
+    this.llm = new Cls({ learningEnabled: true });
+    return this.llm;
   }
 
   /**
@@ -29,7 +30,8 @@ export class FallbackReasoner {
         ? `Given the following context:\n\n${context}\n\nAnswer the question: ${question}`
         : question;
 
-      const result = this.llm.query(prompt, {
+      const llm = await this.getLlm();
+      const result = llm.query(prompt, {
         temperature: 0.0,
         maxTokens: 512,
       });

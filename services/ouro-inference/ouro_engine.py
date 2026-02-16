@@ -232,7 +232,8 @@ class OuroEngine:
                 # Compute entropy of the distribution over the last token
                 last_logits = logits[:, -1, :]  # (batch, vocab)
                 entropy = self._compute_entropy(last_logits)
-                gate_value = max(0.0, 1.0 - entropy / math.log(last_logits.shape[-1]))
+                log_vocab = math.log(max(last_logits.shape[-1], 2))
+                gate_value = max(0.0, min(1.0, 1.0 - entropy / log_vocab))
 
                 trace.append(
                     LoopTrace(
@@ -324,9 +325,12 @@ class OuroEngine:
     @staticmethod
     def _compute_entropy(logits: torch.Tensor) -> float:
         """Compute Shannon entropy of a logit distribution (last token)."""
-        probs = F.softmax(logits, dim=-1)
+        probs = F.softmax(logits.float(), dim=-1)
         log_probs = torch.log(probs + 1e-12)
         entropy = -(probs * log_probs).sum(dim=-1).mean().item()
+        # Guard against NaN/Inf from fp16 edge cases
+        if math.isnan(entropy) or math.isinf(entropy):
+            return 1.0
         return float(entropy)
 
     def _generate_from_hidden(

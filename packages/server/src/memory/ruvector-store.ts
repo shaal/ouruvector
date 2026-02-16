@@ -12,9 +12,12 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { VectorDb } from '@ruvector/core';
-import { RuvectorLayer, differentiableSearch } from '@ruvector/gnn';
-import { SonaEngine } from '@ruvector/sona';
+import ruvectorCore from '@ruvector/core';
+const { VectorDb } = ruvectorCore as { VectorDb: typeof import('@ruvector/core').VectorDb };
+import ruvectorGnn from '@ruvector/gnn';
+const { RuvectorLayer, differentiableSearch } = ruvectorGnn as typeof import('@ruvector/gnn');
+import ruvectorSona from '@ruvector/sona';
+const { SonaEngine } = ruvectorSona as { SonaEngine: typeof import('@ruvector/sona').SonaEngine };
 import { nanoid } from 'nanoid';
 import type {
   GraphEdge,
@@ -105,7 +108,7 @@ export class MemoryStore {
     this.vectorDb = new VectorDb({
       dimensions: DIMENSIONS,
       storagePath: join(this.dataDir, 'hnsw'),
-      distanceMetric: 'cosine',
+      distanceMetric: 'Cosine',
     });
 
     /* ----- ruvector gnn ----- */
@@ -133,7 +136,7 @@ export class MemoryStore {
     for (const doc of this.documents.values()) {
       if (doc.embedding) {
         try {
-          await this.vectorDb.insert({ id: doc.id, vector: doc.embedding });
+          await this.vectorDb.insert({ id: doc.id, vector: new Float32Array(doc.embedding) });
         } catch {
           /* duplicate id — already present */
         }
@@ -169,8 +172,8 @@ export class MemoryStore {
       createdAt: Date.now(),
     };
 
-    /* HNSW insert */
-    await this.vectorDb.insert({ id, vector: doc.embedding });
+    /* HNSW insert — native binding requires Float32Array */
+    await this.vectorDb.insert({ id, vector: new Float32Array(doc.embedding) });
 
     /* In-memory + persist */
     this.documents.set(id, stored);
@@ -207,7 +210,7 @@ export class MemoryStore {
 
     /* 1. HNSW vector search */
     const hnswResults = await this.vectorDb.search({
-      vector: queryEmbedding,
+      vector: new Float32Array(queryEmbedding),
       k: Math.min(searchK, Math.max(this.documents.size, 1)),
       efSearch: 128,
     });
@@ -310,7 +313,7 @@ export class MemoryStore {
 
     /* Store query embedding in HNSW so future similar queries benefit */
     try {
-      await this.vectorDb.insert({ id: `interaction:${id}`, vector: interaction.queryEmbedding });
+      await this.vectorDb.insert({ id: `interaction:${id}`, vector: new Float32Array(interaction.queryEmbedding) });
     } catch {
       /* non-critical */
     }
